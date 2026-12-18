@@ -33,6 +33,12 @@ export interface PollinationsModel {
     category: ModelCategory;
     aliases: string[];
     pricing: ModelPricing;
+    flat_rate?: boolean;          // billing mode, not a price
+    required_safety?: unknown;    // validate at the spending boundary
+    output_formats?: unknown;     // validate against the per-format contract at use
+    pricing_variants?: unknown;
+    pricing_adjustments?: unknown;
+    pricing_units?: unknown;
     paid_only: boolean;
     community: boolean;
     source: 'official' | 'community';

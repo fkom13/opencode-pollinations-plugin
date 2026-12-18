@@ -37,8 +37,9 @@ export const polliGenConfirmTool: ToolDefinition = tool({
         const executionArgs = { ...pendingReq.args };
         const CONFIRM_SYMBOL = Symbol.for('polli_confirmed');
         (executionArgs as any)[CONFIRM_SYMBOL] = true;
+        (executionArgs as any)[Symbol.for('polli_approved_cost')] = pendingReq.estimatedCost;
 
-        context.metadata({ title: t('tools.polli_gen_confirm.toast_confirmed', { toolName: pendingReq.toolName, cost: formatCost(pendingReq.estimatedCost) }) });
+        context.metadata({ title: t('tools.polli_gen_confirm.toast_confirmed', { toolName: pendingReq.toolName, cost: pendingReq.estimatedCost === null ? t('cost_guard.unknown_amount') : formatCost(pendingReq.estimatedCost) }) });
 
         // Execute original tool and clean up
         removePendingRequest(reqId);

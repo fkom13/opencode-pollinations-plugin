@@ -75,7 +75,7 @@ function detectOutputType(raw: any): ModelCategory {
 
 // ─── Model Mapping ──────────────────────────────────────────────────────
 
-function mapRawToModel(raw: any, fallbackCategory: ModelCategory, averageCost?: number): PollinationsModel {
+export function mapRawToModel(raw: any, fallbackCategory: ModelCategory, averageCost?: number): PollinationsModel {
     const category = detectCategory(raw);
     const inputMods: string[] = raw.input_modalities || ['text'];
     const outputMods: string[] = raw.output_modalities || ['text'];
@@ -93,6 +93,12 @@ function mapRawToModel(raw: any, fallbackCategory: ModelCategory, averageCost?: 
         category,
         aliases: raw.aliases || [],
         pricing,
+        flat_rate: typeof raw.flat_rate === 'boolean' ? raw.flat_rate : undefined,
+        required_safety: raw.required_safety,
+        output_formats: raw.output_formats,
+        pricing_variants: raw.pricing_variants,
+        pricing_adjustments: raw.pricing_adjustments,
+        pricing_units: raw.pricing_units,
         paid_only: raw.paidOnly === true || raw.paid_only === true,
         community: raw.community === true || raw.source === 'community' || String(raw.id || raw.name || '').startsWith('community/'),
         source: (raw.community === true || raw.source === 'community' || String(raw.id || raw.name || '').startsWith('community/')) ? 'community' : 'official',
@@ -203,6 +209,17 @@ export async function fetchAllModels(apiKey?: string): Promise<PollinationsModel
                 if (v1Item.input_modalities) item.input_modalities = v1Item.input_modalities;
                 if (v1Item.output_modalities) item.output_modalities = v1Item.output_modalities;
                 if (v1Item.context_length) item.context_length = v1Item.context_length;
+                for (const key of ['flat_rate', 'output_formats', 'pricing_variants', 'pricing_adjustments', 'pricing_units']) {
+                    if (v1Item[key] !== undefined) item[key] = v1Item[key];
+                }
+                // During staggered catalog refreshes, an empty list from one
+                // endpoint must not hide an obligation reported by the other.
+                if (v1Item.required_safety !== undefined) {
+                    const a = item.required_safety, b = v1Item.required_safety;
+                    item.required_safety = a === undefined ? b :
+                        Array.isArray(a) && Array.isArray(b) ? [...new Set([...a, ...b])] :
+                        (Array.isArray(a) ? b : a);
+                }
                 if (v1Item.tools !== undefined) item.tools = v1Item.tools;
                 if (v1Item.reasoning !== undefined) item.reasoning = v1Item.reasoning;
                 if (v1Item.reasoning_options !== undefined) item.reasoning_options = v1Item.reasoning_options;

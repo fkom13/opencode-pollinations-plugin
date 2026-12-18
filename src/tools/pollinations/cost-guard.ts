@@ -10,6 +10,7 @@
 import { loadConfig, CONFIG_DIR } from '../../server/config.js';
 import { ModelRegistry } from '../../server/models/index.js';
 import { formatCost } from './shared.js';
+import { catalogQuote, tokenPriced } from './cost-quote.js';
 import { t } from '../../locales/index.js';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -20,6 +21,8 @@ export interface CostCheckResult {
     allowed: boolean;
     reason?: string;
     confirmationRequired?: boolean;
+    /** Conservative local quote; null means no reliable total. */
+    estimate?: number | null;
     pendingRequestId?: string;
     message?: string;
 }
@@ -39,7 +42,7 @@ export interface PendingRequest {
     id: string;
     toolName: string;
     args: any;
-    estimatedCost: number;
+    estimatedCost: number | null;
     model: string;
     timestamp: number;
 }
@@ -80,16 +83,7 @@ export function removePendingRequest(id: string) {
 // ─── Main Function ───────────────────────────────────────────────────────
 
 export function isTokenBased(category: 'image' | 'video' | 'audio' | 'text' | '3d' | 'decision', modelName: string): boolean {
-    const m = ModelRegistry.getByNameOrAlias(category, modelName);
-    return !!(m?.pricing && (
-        m.pricing.completionImageTokens !== undefined ||
-        m.pricing.completionVideoTokens !== undefined ||
-        m.pricing.completionAudioTokens !== undefined ||
-        m.pricing.completionTextTokens !== undefined ||
-        m.pricing.promptTextTokens !== undefined ||
-        m.pricing.promptImageTokens !== undefined ||
-        m.pricing.promptAudioTokens !== undefined
-    ) && (m.pricing.completionVideoSeconds === undefined && m.pricing.completionAudioSeconds === undefined));
+    return tokenPriced(ModelRegistry.getByNameOrAlias(category, modelName));
 }
 
 /**
@@ -122,68 +116,49 @@ export function checkCostControl(
         return { allowed: false, reason: 'invalid_cost_estimate', message: 'Cost estimate unavailable or invalid; paid generation blocked.' };
     }
 
-    // Détection token-based (si le modèle a une de ces propriétés de tarification, il est variable)
-    const _isTokenBased = isTokenBased(category, modelName);
-
-    const maxCost = options.estimatedIsMax
-        ? estimatedCost
-        : (_isTokenBased ? estimatedCost * 3 : estimatedCost);
-
-    // ─── Bypass Check (For polli_gen_confirm) ────────────────
-    if (args && (args as any)[Symbol.for('polli_confirmed')]) {
-        return {
-            allowed: true,
-            message: _isTokenBased
-                ? t('cost_guard.cost_validated_max', { maxCost: formatCost(maxCost) })
-                : t('cost_guard.cost_validated', { cost: formatCost(estimatedCost) })
-        };
+    // An unlisted beta media model has no verified unit table; legacy
+    // image/video fallbacks are UI hints, not billable-model quotes.
+    const missingMediaPrice = !m && (category === 'image' || category === 'video');
+    const quote = catalogQuote(m, args, missingMediaPrice ? NaN : estimatedCost, options.estimatedIsMax);
+    const maxCost = quote.guardEstimate;
+    const average = quote.displayEstimate;
+    const variable = tokenPriced(m);
+    const safetyNote = quote.safety && quote.safety > 0
+        ? '\n' + t('cost_guard.safety_reserve', { cost: formatCost(quote.safety) }) : '';
+    const unknownText = t('cost_guard.unknown_total');
+    if (!enablePaid && (m?.paid_only || maxCost === null || (quote.safety ?? 0) > 0)) {
+        return { allowed: false, estimate: maxCost, reason: 'paid_model_disabled',
+            message: t('cost_guard.wallet_protected', { modelName }) };
+    }
+    // Unknown required checks are never interpreted as a zero fee. Where
+    // the caller supplied its own budget we cannot compare an unbounded
+    // amount with it; a confirmation from another tool must not override it.
+    if (quote.safety === null || (maxCost === null && options.costLimit !== undefined)) {
+        return { allowed: false, estimate: null, reason: 'unpriced_cost', message: unknownText + safetyNote };
     }
 
-    // ─── Rule 1: Wallet Protection (Hard Block) ────
-    if (!enablePaid) {
-        if (m?.paid_only) {
-            return {
-                allowed: false,
-                reason: 'paid_model_disabled',
-                message: t('cost_guard.wallet_protected', { modelName }),
-            };
-        }
-        // TODO: (Future) Add Check against FreeTier Quota empty API
+    const confirmed = args?.[Symbol.for('polli_confirmed')] === true;
+    const approved = args?.[Symbol.for('polli_approved_cost')];
+    const covered = confirmed && (approved === null ||
+        (typeof approved === 'number' && Number.isFinite(approved) && maxCost !== null && maxCost <= approved));
+    if (covered) {
+        const message = maxCost === null ? unknownText : variable
+            ? t('cost_guard.cost_validated_max', { maxCost: formatCost(maxCost) })
+            : t('cost_guard.cost_validated', { cost: formatCost(maxCost) });
+        return { allowed: true, estimate: maxCost, message: message + safetyNote };
     }
-
-    // ─── Rule 2: Cost Confirmation (Suspend & Ticket) ─
-    if (askConfirm && maxCost > costLimit) {
+    if (maxCost === null || (askConfirm && maxCost > costLimit) || (confirmed && !covered)) {
         const reqId = `req_${Math.random().toString(16).substring(2, 10)}`;
-        savePendingRequest({
-            id: reqId,
-            toolName,
-            args,
-            estimatedCost: maxCost,
-            model: modelName,
-            timestamp: Date.now()
-        });
-
-        const reasonText = _isTokenBased
-            ? t('cost_guard.reason_token', { cost: formatCost(estimatedCost), maxCost: formatCost(maxCost), limit: formatCost(costLimit) })
-            : t('cost_guard.reason_fixed', { cost: formatCost(estimatedCost), limit: formatCost(costLimit) });
-
-        return {
-            allowed: false, // NOT allowed to proceed automatically
-            confirmationRequired: true,
-            pendingRequestId: reqId,
-            reason: 'cost_exceeds_limit',
-            message: t('cost_guard.confirmation_req', { reasonText, reqId }),
-        };
+        savePendingRequest({ id: reqId, toolName, args, estimatedCost: maxCost, model: modelName, timestamp: Date.now() });
+        const reason = maxCost === null || average === null ? unknownText : variable
+            ? t('cost_guard.reason_token', { cost: formatCost(average), maxCost: formatCost(maxCost), limit: formatCost(costLimit) })
+            : t('cost_guard.reason_fixed', { cost: formatCost(maxCost), limit: formatCost(costLimit) });
+        return { allowed: false, estimate: maxCost, confirmationRequired: true, pendingRequestId: reqId,
+            reason: maxCost === null ? 'unknown_cost_confirmation' : 'cost_exceeds_limit',
+            message: t('cost_guard.confirmation_req', { reasonText: reason + safetyNote, reqId }) };
     }
-
-    // ─── All checks passed ────────────────────────────────────────────────
-    return {
-        allowed: true,
-        message: estimatedCost > 0
-            ? (_isTokenBased
-                ? t('cost_guard.estimated_max', { cost: formatCost(estimatedCost), maxCost: formatCost(maxCost) })
-                : t('cost_guard.estimated', { cost: formatCost(estimatedCost) })
-            )
-            : undefined,
-    };
+    const summary = maxCost > 0 && average !== null ? (variable
+        ? t('cost_guard.estimated_max', { cost: formatCost(average), maxCost: formatCost(maxCost) })
+        : t('cost_guard.estimated', { cost: formatCost(maxCost) })) : '';
+    return { allowed: true, estimate: maxCost, message: (summary + safetyNote) || undefined };
 }

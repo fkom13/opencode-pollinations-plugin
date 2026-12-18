@@ -51,7 +51,9 @@ function getCacheFilePath(): string {
     return path.join(dir, 'pollinations_models_cache.json');
 }
 
+const CACHE_SCHEMA = 2; // v1 omitted flat pricing, required safety and output capabilities.
 interface CacheData {
+    schema: number;
     timestamp: number;
     models: PollinationsModel[];
 }
@@ -61,7 +63,8 @@ function loadCacheFromDisk(): CacheData | null {
         const filePath = getCacheFilePath();
         if (fs.existsSync(filePath)) {
             const content = fs.readFileSync(filePath, 'utf-8');
-            return JSON.parse(content) as CacheData;
+            const data = JSON.parse(content) as CacheData | null;
+            return data?.schema === CACHE_SCHEMA && Array.isArray(data.models) ? data : null;
         }
     } catch (e) {
         log(`[ModelRegistry] Failed to load cache from disk: ${e}`);
@@ -72,7 +75,7 @@ function loadCacheFromDisk(): CacheData | null {
 function saveCacheToDisk(models: PollinationsModel[], timestamp: number): void {
     try {
         const filePath = getCacheFilePath();
-        const data: CacheData = { timestamp, models };
+        const data: CacheData = { schema: CACHE_SCHEMA, timestamp, models };
         fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
     } catch (e) {
         log(`[ModelRegistry] Failed to save cache to disk: ${e}`);

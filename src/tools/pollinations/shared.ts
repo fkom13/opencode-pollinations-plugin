@@ -268,6 +268,9 @@ const _STATIC_MUSIC_MODEL = {
 
 function formatPricingForDisplay(m: PollinationsModel): string {
     const p = m.pricing;
+    if (m.flat_rate === true && numericCatalogPrice(p.completionImageTokens) !== undefined) {
+        return `${p.completionImageTokens} 🌻/gen${m.paid_only ? ' 💎' : ''}`;
+    }
     if (p.completionImageTokens) {
         return p.completionImageTokens < 0.001
             ? 'tokens'
@@ -628,9 +631,10 @@ export function estimateImageCost(model: string): number {
     if (ModelRegistry.isReady()) {
         const m = ModelRegistry.getByNameOrAlias('image', model);
         if (m) {
+            const image = numericCatalogPrice(m.pricing.completionImageTokens);
+            if (m.flat_rate === true && image !== undefined) return image;
             const avg = numericCatalogPrice(m.averageCost);
             if (avg !== undefined) return avg;
-            const image = numericCatalogPrice(m.pricing.completionImageTokens);
             if (image !== undefined) return image;
         }
     }
