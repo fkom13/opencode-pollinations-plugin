@@ -7,6 +7,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). Versioning: [S
 
 ---
 
+## [7.1.0] — 2026-12-18
+
+### Added
+
+- The image tool now offers model-declared output formats and GIF frame controls from the Pollinations catalog, including animated Sunburst GIF when advertised. Existing default image calls remain supported. The plugin does not assume all models support SVG or GIF.
+- CI exercises installer compatibility and the native OpenCode host at both 2.2.5 and 2.6.4; the legacy v1 setup remains available.
+
+### Fixed
+
+- The OpenCode installer preserves JSONC comments, existing plugin entries and version pins; it refuses ambiguous mixed v1/v2 configuration instead of deleting an entry.
+- Cost estimates honor explicit per-generation pricing and account for required safety checks and paid options. Unpriced costs are no longer treated as zero. Confirmation is a plugin-local safeguard, not an upstream spending cap.
+- Image-related HTTPS downloads use a bounded redirect policy and do not forward authorization headers to a different origin.
+
 ## [7.0.1] — 2026-11-09
 
 Documentation and configuration-manager parity hotfix (no changes to media generation or model proxy). All six README languages now describe `polli_decision`, `polli_config`, the full v7 command/configuration surface, billing restrictions and concrete JSON examples. The technical manual includes the decision schema and native terminal command map. The agent-facing `polli_config` now exposes Community model visibility, Managed Agent enablement and local budget, and validated timeout overrides/reset, matching v7 native command capabilities. Isolated regression tests prevent invalid configuration writes and key disclosure.

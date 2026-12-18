@@ -1,4 +1,4 @@
-# 🌸 Pollinations AI 插件 - OpenCode版 (v7.0.1)
+# 🌸 Pollinations AI 插件 - OpenCode版 (v7.1.0)
 
 > ⚠️ **Service update, November 2026.** 个人 Pruna P-Video Playground 已停用。`gen_video_free` 可能仍存在于已发布的 v6.5.5 包中，但已失效且将在 v7 删除。`gen_edit_image_free` 仍可用；`polli_gen_video` 需要认证并可能消耗 Pollen。
 

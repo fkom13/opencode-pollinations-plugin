@@ -1,4 +1,4 @@
-# 🌸 Pollinations AI Plugin for OpenCode (v7.0.1)
+# 🌸 Pollinations AI Plugin for OpenCode (v7.1.0)
 
 > ⚠️ **Service update, November 2026.** The retired personal Pruna P-Video Playground is no longer available. `gen_video_free` may remain in published v6.5.5 but does not work and is removed in v7. `gen_edit_image_free` remains available; `polli_gen_video` requires Pollinations authentication and may cost Pollen.
 
