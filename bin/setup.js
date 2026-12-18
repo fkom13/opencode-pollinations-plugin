@@ -1,157 +1,127 @@
 #!/usr/bin/env node
-/**
- * opencode-pollinations-plugin setup CLI
- * Injects the plugin into ~/.config/opencode/opencode.json (or OPENCODE_CONFIG_DIR).
- */
-import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
-import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
-import { spawnSync } from 'child_process';
+/** Install the plugin in OpenCode's global JSON/JSONC config, without replacing user settings. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const pkg = require(path.join(__dirname, '..', 'package.json'));
+const { applyEdits, getNodeValue, modify, parseTree } = require('jsonc-parser');
+const pkg = require('../package.json');
+const NAME = pkg.name;
 
-const PLUGIN_SPEC = 'opencode-pollinations-plugin';
-
-function getConfigPaths() {
-    const custom = process.env.OPENCODE_CONFIG_DIR;
-    const base = custom
-        ? path.resolve(custom)
-        : path.join(os.homedir(), '.config', 'opencode');
-    return {
-        dir: base,
-        file: path.join(base, 'opencode.json'),
-    };
-}
-
-function loadJson(file) {
-    if (!fs.existsSync(file)) return {};
-    try {
-        return JSON.parse(fs.readFileSync(file, 'utf-8'));
-    } catch (e) {
-        console.error(`❌ Failed to parse ${file}: ${e.message}`);
-        process.exit(1);
+function configPath() {
+    if (process.env.OPENCODE_CONFIG) return path.resolve(process.env.OPENCODE_CONFIG);
+    const dir = process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'opencode');
+    const json = path.resolve(dir, 'opencode.json');
+    const jsonc = path.resolve(dir, 'opencode.jsonc');
+    if (fs.existsSync(json) && fs.existsSync(jsonc)) {
+        throw Error('Both opencode.json and opencode.jsonc exist; set OPENCODE_CONFIG to the intended file. No files changed.');
     }
-}
-
-function saveJson(file, data) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+    return fs.existsSync(jsonc) ? jsonc : json;
 }
 
 function detectOpenCodeMajor() {
-    const candidates = [process.env.OPENCODE_BIN, 'opencode'].filter(Boolean);
-    for (const command of candidates) {
-        try {
-            const result = spawnSync(command, ['--version'], { encoding: 'utf8', timeout: 3000 });
-            const text = `${result.stdout || ''} ${result.stderr || ''}`;
-            const match = text.match(/(?:^|\s)v?(\d+)\.(\d+)\.(\d+)/);
-            if (match) return Number(match[1]);
-        } catch { }
-    }
-    return null;
+    const bin = process.env.OPENCODE_BIN || 'opencode';
+    const child = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    const match = child.status === 0 && (child.stdout + ' ' + child.stderr).match(/(?:^|\s)v?(\d+)\.(\d+)\.(\d+)/);
+    return match ? Number(match[1]) : null;
 }
 
-function ensurePlugin(config) {
-    const plugins = Array.isArray(config.plugins)
-        ? [...config.plugins]
-        : Array.isArray(config.plugin)
-            ? [...config.plugin]
-            : [];
-
-    const already = plugins.some((p) => {
-        if (typeof p === 'string') {
-            return p === PLUGIN_SPEC || p.includes('opencode-pollinations-plugin');
-        }
-        if (p && typeof p === 'object') {
-            const id = p.id || p.name || p.package || '';
-            return String(id).includes('opencode-pollinations-plugin');
-        }
-        return false;
-    });
-
-    if (!already) {
-        plugins.push(PLUGIN_SPEC);
+function matchesPackage(entry) {
+    if (Array.isArray(entry)) entry = entry[0]; // OpenCode v1 [package, options]
+    if (entry && typeof entry === 'object') entry = entry.package ?? entry.name ?? entry.id;
+    if (typeof entry !== 'string') return false;
+    if (entry === NAME || entry.startsWith(NAME + '@')) return true;
+    if (/^(?:file:|\.{0,2}\/|~\/|[A-Za-z]:[\\/])/.test(entry)) {
+        return entry.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() === NAME;
     }
-
-    // Preserve an explicit existing generation. On a fresh config, detect
-    // OpenCode: v2 uses `plugins`, v1 uses `plugin`.
-    let targetKey;
-    if (Array.isArray(config.plugins) && !Array.isArray(config.plugin)) targetKey = 'plugins';
-    else if (Array.isArray(config.plugin) && !Array.isArray(config.plugins)) targetKey = 'plugin';
-    else targetKey = detectOpenCodeMajor() >= 2 ? 'plugins' : 'plugin';
-
-    config[targetKey] = plugins;
-    const otherKey = targetKey === 'plugins' ? 'plugin' : 'plugins';
-    if (config[otherKey] !== undefined) delete config[otherKey];
-
-    return { config, already, count: plugins.length };
+    return false;
 }
 
-function printHelp() {
-    console.log(`
-🌸 opencode-pollinations-plugin v${pkg.version}
+function parseDocument(source) {
+    const errors = [];
+    const doc = parseTree(source, errors, { allowTrailingComma: true });
+    if (errors.length || !doc || doc.type !== 'object') {
+        throw Error('Invalid JSON/JSONC config: expected a single object. No files changed.');
+    }
+    return doc;
+}
 
-Usage:
-  npx opencode-pollinations-plugin          Inject plugin into OpenCode config
-  npx opencode-pollinations-plugin --check  Check if plugin is already configured
-  npx opencode-pollinations-plugin --help   Show this help
+function plan(source) {
+    const doc = parseDocument(source);
+    const fields = doc.children.filter(p => ['plugin', 'plugins'].includes(p.children[0].value));
+    if (fields.length > 1) {
+        throw Error('Conflicting or duplicate plugin/plugin(s) lists: choose one for your OpenCode version. No files changed.');
+    }
+    const field = fields[0];
+    const key = field ? field.children[0].value : detectOpenCodeMajor() >= 2 ? 'plugins' : 'plugin';
+    const array = field?.children[1];
+    if (array && array.type !== 'array') throw Error('Expected an array for "' + key + '". No files changed.');
+    const list = array ? getNodeValue(array) : [];
+    if (list.some(matchesPackage)) return { already: true, count: list.length, key };
+    if (list.some(entry => entry === '-' + NAME || entry === '-pollinations')) {
+        throw Error('The plugin is explicitly disabled. No files changed.');
+    }
+    const options = { formattingOptions: { insertSpaces: !/^\t/m.test(source), tabSize: 2, eol: source.includes('\r\n') ? '\r\n' : '\n' } };
+    const edits = array ? modify(source, [key, -1], NAME, options) : modify(source, [key], [NAME], options);
+    const next = applyEdits(source, edits);
+    parseDocument(next);
+    return { already: false, count: list.length + 1, key, next };
+}
 
-Config file:
-  $OPENCODE_CONFIG_DIR/opencode.json
-  or ~/.config/opencode/opencode.json
-  (auto-detects OpenCode v1 plugin vs v2 plugins on fresh configs)
-
-After install:
-  1. Restart OpenCode
-  2. Run: /poll login   (or /poll connect sk_...)
-  3. Run: /poll help
-`);
+function save(file, original, next) {
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true });
+    // Respect existing symlinks; do not replace a user's symlink with a new file.
+    const dest = original === null ? file : fs.realpathSync(file);
+    const mode = original === null ? 0o600 : fs.statSync(dest).mode & 0o777;
+    const tmp = path.join(path.dirname(dest), '.pollinations-setup-' + randomUUID() + '.tmp');
+    try {
+        fs.writeFileSync(tmp, next, { flag: 'wx', mode: 0o600 });
+        fs.chmodSync(tmp, mode);
+        if (original === null) {
+            // A concurrent creator wins; never replace a file that appeared since the read.
+            fs.linkSync(tmp, dest);
+        } else {
+            if (fs.readFileSync(dest, 'utf8') !== original) throw Error('The config changed during setup; run the installer again.');
+            fs.renameSync(tmp, dest);
+        }
+    } finally {
+        fs.rmSync(tmp, { force: true });
+    }
 }
 
 function main() {
     const args = process.argv.slice(2);
     if (args.includes('--help') || args.includes('-h')) {
-        printHelp();
+        console.log('🌸 opencode-pollinations-plugin v' + pkg.version + '\nUsage: npx opencode-pollinations-plugin [--check | --help]\n' +
+            'Checks or updates opencode.json or opencode.jsonc, preserving unrelated settings and comments.\n' +
+            'Set OPENCODE_CONFIG for an exact file, or OPENCODE_CONFIG_DIR for its directory.\n' +
+            'OpenCode v2 also supports: opencode plugin add ' + NAME + '@' + pkg.version + '\n' +
+            'A bare npm name does not auto-update in v2. Use opencode plugin update ' + NAME + ' for explicit updates.');
         return;
     }
-
-    const { dir, file } = getConfigPaths();
-    const checkOnly = args.includes('--check');
-
-    console.log(`🌸 Pollinations OpenCode Plugin v${pkg.version}`);
-    console.log(`📁 Config: ${file}`);
-
-    const config = loadJson(file);
-    const { config: next, already, count } = ensurePlugin(config);
-
-    if (checkOnly) {
-        if (already) {
-            console.log(`✅ Plugin already configured (${count} plugin entr${count === 1 ? 'y' : 'ies'})`);
-            process.exit(0);
-        }
-        console.log('❌ Plugin not found in config');
-        process.exit(1);
+    const file = configPath();
+    console.log('🌸 Pollinations OpenCode Plugin v' + pkg.version + '\n📁 Config: ' + file);
+    let original = null;
+    try { original = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const bom = original?.startsWith('\uFEFF') ? '\uFEFF' : '';
+    const result = plan(original === null ? '{}\n' : original.slice(bom.length));
+    if (args.includes('--check')) {
+        console.log(result.already ? '✅ Plugin already configured' : '❌ Plugin not found in config');
+        process.exitCode = result.already ? 0 : 1;
+        return;
     }
-
-    if (already) {
+    if (result.already) {
         console.log('✅ Plugin already present in config — nothing to change.');
     } else {
-        saveJson(file, next);
+        save(file, original, bom + result.next);
         console.log('✅ Plugin injected into OpenCode config.');
     }
-
-    console.log(`
-Next steps:
-  1. Restart OpenCode
-  2. /poll login          # 1-click device login
-     or /poll connect sk_...
-  3. /poll help           # commands & free tools
-  4. /poll quests         # free Pollen waiting to claim
-`);
+    console.log('Next steps: restart OpenCode, then run /poll login or /poll help.');
 }
 
-main();
+try { main(); } catch (e) { console.error('❌ ' + e.message); process.exitCode = 1; }
