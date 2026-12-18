@@ -645,7 +645,9 @@ function testCanonicalImageOptions() {
     const start = source.indexOf('const params = new URLSearchParams(');
     const end = source.indexOf('const promptEncoded =', start);
     assert(start >= 0 && end > start, 'image query builder found');
-    const buildParams = new Function('args', 'model', 'width', 'height', source.slice(start, end) + '\nreturn params;');
+    const query = new Function('args', 'model', 'width', 'height', 'output', source.slice(start, end) + '\nreturn params;');
+    // These legacy calls select no output format. The full GIF tool path is covered by test-image-output.mjs.
+    const buildParams = (args, model, width, height) => query(args, model, width, height, { params: {} });
     for (const model of ['gptimage', 'gptimage-large', 'openai/gpt-image-1-mini', 'openai/gpt-image-1.5', 'openai/gpt-image-2']) {
         const params = buildParams({ quality: 'high', transparent: false }, model, 1024, 1024);
         assert(params.get('model') === model, `${model}: request ID preserved`);
@@ -656,6 +658,7 @@ function testCanonicalImageOptions() {
     assert(!other.has('quality') && !other.has('transparent'), 'non-GPT filtering unchanged');
     const omitted = buildParams({}, 'openai/gpt-image-1-mini', 1024, 1024);
     assert(!omitted.has('quality') && !omitted.has('transparent'), 'omitted options stay omitted');
+    assert(!omitted.has('output_format') && !omitted.has('frame_count') && !omitted.has('frame_duration_ms'), 'default image calls do not send output overrides');
 }
 
 // ─── MAIN ────────────────────────────────────────────────────────────────
