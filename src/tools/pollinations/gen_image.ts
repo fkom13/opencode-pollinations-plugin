@@ -30,10 +30,12 @@ import {
     validateHttpUrl,
 } from './shared.js';
 import { loadConfig } from '../../server/config.js';
-import { checkCostControl, isTokenBased } from './cost-guard.js';
+import { checkCostControl } from './cost-guard.js';
 import { validateTimeoutSeconds } from './timeout-policy.js';
 import { resolveCapabilityTimeout } from './tool-capability-registry.js';
 import { persistArtifact } from './artifact-core.js';
+import { resolveImageOutput } from './image-output.js';
+import { ModelRegistry } from '../../server/models/index.js';
 import { parsePolliErrorFromThrow } from './error-parser.js';
 import { emitStatusToast } from '../../server/toast.js';
 import { t } from '../../locales/index.js';
@@ -53,6 +55,9 @@ export const polliGenImageTool: ToolDefinition = tool({
         width: tool.schema.number().min(256).max(4096).optional().describe(t('tools.image.arg_width')),
         height: tool.schema.number().min(256).max(4096).optional().describe(t('tools.image.arg_height')),
         reference_image: tool.schema.string().optional().describe(t('tools.image.arg_ref')),
+        output_format: tool.schema.enum(['jpeg', 'png', 'webp', 'gif']).optional().describe(t('tools.image.arg_format')),
+        frame_count: tool.schema.number().int().min(2).max(16).optional().describe(t('tools.image.arg_frames')),
+        frame_duration_ms: tool.schema.number().int().min(20).max(2000).optional().describe(t('tools.image.arg_frame_ms')),
         seed: tool.schema.number().optional().describe(t('tools.image.arg_seed')),
         quality: tool.schema.enum(['low', 'med', 'high']).optional().describe(t('tools.image.arg_quality')),
         transparent: tool.schema.boolean().optional().describe(t('tools.image.arg_trans')),
@@ -105,11 +110,21 @@ export const polliGenImageTool: ToolDefinition = tool({
             return t('tools.image.invalid_timeout', { reason: timeoutCheck.reason || '' });
         }
 
+        const catalog = ModelRegistry.getByNameOrAlias('image', model);
+        const output = resolveImageOutput(args, catalog && 'output_formats' in catalog ? catalog.output_formats : undefined);
+        if (!output.ok) return t('tools.image.invalid_params', { error: output.error });
+        // Freeze resolved GIF defaults in the pending ticket, not just in the final HTTP request.
+        const requestArgs = output.params.frame_count !== undefined ? {
+            ...args,
+            frame_count: Number(output.params.frame_count),
+            frame_duration_ms: Number(output.params.frame_duration_ms),
+        } : args;
+
         // Estimate cost
         const estimatedCost = estimateImageCost(model);
 
         // Cost Guard check V2
-        const costCheck = checkCostControl('polli_gen_image', args, model, estimatedCost, 'image');
+        const costCheck = checkCostControl('polli_gen_image', requestArgs, model, estimatedCost, 'image');
         if (!costCheck.allowed) {
             return costCheck.message || t('tools.image.blocked');
         }
@@ -137,6 +152,7 @@ export const polliGenImageTool: ToolDefinition = tool({
 
             // Model parameter
             params.set('model', model);
+            for (const [key, value] of Object.entries(output.params)) params.set(key, value);
 
             // Seed
             if (args.seed !== undefined) {
@@ -167,7 +183,7 @@ export const polliGenImageTool: ToolDefinition = tool({
             if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
             // 1. Fetch balance avant génération
-            const balBefore = await fetchEnterBalance();
+            const balBefore = args.output_format === 'gif' ? null : await fetchEnterBalance();
 
             const timeoutSeconds = resolveCapabilityTimeout('gen_image', model, args.timeout_seconds, config.timeouts ?? null);
             const result = await httpsGet(url, headers, timeoutSeconds * 1000);
@@ -227,6 +243,9 @@ export const polliGenImageTool: ToolDefinition = tool({
                 lines.push('');
             }
 
+            if (args.output_format && persisted.detected?.format !== args.output_format) {
+                lines.push(t('tools.image.format_mismatch', { requested: args.output_format, actual: persisted.detected?.format ?? '?' }));
+            }
             lines.push(t('tools.image.res_title'));
             lines.push(`━━━━━━━━━━━━━━━━━━`);
             lines.push(t('tools.image.res_prompt', { prompt: args.prompt.substring(0, 100) + (args.prompt.length > 100 ? '...' : '') }));
@@ -243,12 +262,12 @@ export const polliGenImageTool: ToolDefinition = tool({
 
             // Pricing details (Estimé vs Réel)
             if (isCostEstimatorEnabled()) {
-                const maxCost = estimatedCost * 3;
                 lines.push(t('tools.image.cost_title'));
-                if (isTokenBased('image', usedModel)) {
-                    lines.push(`- Cost   : ${formatCost(estimatedCost)} (Max théorique: ${formatCost(maxCost)})`);
-                } else {
-                    lines.push(t('tools.image.cost_estimated', { cost: formatCost(estimatedCost) }));
+                const quote = 'estimate' in costCheck ? costCheck.estimate : undefined;
+                if (typeof quote === 'number' && Number.isFinite(quote)) {
+                    lines.push(t('tools.image.cost_estimated', { cost: formatCost(quote) }));
+                } else if (costCheck.message) {
+                    lines.push(costCheck.message);
                 }
                 if (realCost !== undefined) {
                     lines.push(t('tools.image.cost_real_wallet', { cost: formatCost(realCost) }));
