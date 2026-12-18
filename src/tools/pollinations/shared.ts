@@ -6,6 +6,7 @@
  */
 
 import * as https from 'https';
+import { parseHttpsTarget, nextHttpsGet } from './https-redirect-policy.js';
 import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -309,10 +310,17 @@ export function httpsGet(
     headers: Record<string, string> = {},
     timeoutMs: number = 300000
 ): Promise<{ data: Buffer; headers: Record<string, string> }> {
+    return httpsGetHop(url, headers, timeoutMs, 0);
+}
+
+function httpsGetHop(
+    url: string, headers: Record<string, string>, timeoutMs: number, followed: number,
+): Promise<{ data: Buffer; headers: Record<string, string> }> {
     return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(url);
+        const parsedUrl = parseHttpsTarget(url);
         const options = {
             hostname: parsedUrl.hostname,
+            port: parsedUrl.port || undefined,
             path: parsedUrl.pathname + parsedUrl.search,
             method: 'GET',
             headers: {
@@ -322,9 +330,14 @@ export function httpsGet(
         };
 
         const req = https.request(options, (res) => {
-            // Handle redirects (propagate the timeout on follow)
-            if ([301, 302, 307].includes(res.statusCode || 0) && res.headers.location) {
-                httpsGet(res.headers.location, headers, timeoutMs).then(resolve).catch(reject);
+            if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && res.headers.location) {
+                res.resume();
+                try {
+                    const next = nextHttpsGet(parsedUrl, res.headers.location, headers, followed);
+                    httpsGetHop(next.url.href, next.headers, timeoutMs, followed + 1).then(resolve, reject);
+                } catch (error) {
+                    reject(error);
+                }
                 return;
             }
 
