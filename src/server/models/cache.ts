@@ -33,6 +33,9 @@ const STATIC_FALLBACK: PollinationsModel[] = [
     { name: 'whisper', description: 'Whisper v3 STT', category: 'audio', aliases: [], pricing: { currency: 'pollen', promptAudioSeconds: 0.0000445 }, paid_only: false, community: false, source: 'official', supportsI2X: false, outputType: 'audio', input_modalities: ['audio'], output_modalities: ['text'] },
 ];
 
+const staticFallbackModels = (): PollinationsModel[] =>
+    STATIC_FALLBACK.map(m => ({ ...m, staticCatalogFallback: true }));
+
 const DEFAULT_TTL = 60 * 60 * 1000; // 1 hour
 
 export type RegistryFetcher = (apiKey?: string) => Promise<PollinationsModel[]>;
@@ -167,7 +170,7 @@ export class ModelRegistryImpl implements ModelRegistryInterface {
             } else {
                 // API returned empty — keep existing data or use fallback
                 if (!this.ready) {
-                    this.models = [...STATIC_FALLBACK];
+                    this.models = staticFallbackModels();
                     this.ready = true;
                     log(`[ModelRegistry] API empty. Using static fallback (${STATIC_FALLBACK.length} models).`);
                 } else {
@@ -176,7 +179,7 @@ export class ModelRegistryImpl implements ModelRegistryInterface {
             }
         } catch (e) {
             if (!this.ready) {
-                this.models = [...STATIC_FALLBACK];
+                this.models = staticFallbackModels();
                 this.ready = true;
                 log(`[ModelRegistry] Fetch failed, using static fallback: ${e}`);
             } else {

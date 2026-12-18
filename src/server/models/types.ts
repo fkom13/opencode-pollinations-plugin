@@ -39,6 +39,7 @@ export interface PollinationsModel {
     pricing_variants?: unknown;
     pricing_adjustments?: unknown;
     pricing_units?: unknown;
+    staticCatalogFallback?: true; // offline display hint, not a provider quote
     paid_only: boolean;
     community: boolean;
     source: 'official' | 'community';

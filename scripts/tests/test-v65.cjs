@@ -388,7 +388,19 @@ async function testGen3dConfirmationDispatcher() {
         configMod.saveConfig({ apiKey: 'sk_fixture_only', costConfirmationRequired: true, costThreshold: 0.15, enablePaidTools: true });
 
         // 2. polli_gen_3d / trellis estimated cost (0.24) > threshold (0.15)
-        const check = costGuard.checkCostControl('polli_gen_3d', {}, 'trellis-2', 0.24, '3d');
+        // A known price requires a model catalog row, even in this fixture.
+        const { ModelRegistry } = await importDist('server/models/cache.js');
+        const lookup = ModelRegistry.getByNameOrAlias;
+        let check;
+        try {
+            ModelRegistry.getByNameOrAlias = () => ({
+                flat_rate: true, paid_only: false,
+                pricing: { currency: 'pollen', completionImageTokens: 0.24 },
+            });
+            check = costGuard.checkCostControl('polli_gen_3d', {}, 'trellis-2', 0.24, '3d');
+        } finally {
+            ModelRegistry.getByNameOrAlias = lookup;
+        }
         assert(check.allowed === false, '3D: cost 0.24 > threshold 0.15 → suspended (not auto-executed)');
         assert(check.confirmationRequired === true, '3D: confirmationRequired flagged');
         assert(typeof check.pendingRequestId === 'string' && check.pendingRequestId.length > 0, '3D: pendingRequestId returned');

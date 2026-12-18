@@ -6,32 +6,28 @@
  * pending-request confirmation flow. This is not a no-key service.
  */
 import { tool, type ToolDefinition } from '@opencode-ai/plugin/tool';
-import { getApiKey, httpsGet, httpsPost } from './shared.js';
-import { checkCostControl } from './cost-guard.js';
+import { getApiKey, httpsGet, httpsPost, numericCatalogPrice } from './shared.js';
+import { checkCatalogCostControl } from './cost-guard.js';
+import { catalogQuote, type CatalogPricing } from './cost-quote.js';
 
 const MODELS_URL = 'https://gen.pollinations.ai/models?category=decision&limit=100';
 const DECISIONS_URL = 'https://gen.pollinations.ai/alpha/decisions';
 
-type DecisionModel = {
-  id?: string; name?: string; aliases?: string[]; paidOnly?: boolean; paid_only?: boolean;
+type DecisionModel = CatalogPricing & {
+  id?: string; name?: string; aliases?: string[];
   pricing?: Record<string, unknown>; health?: { status?: string };
 };
+
+const PRICED_FIELDS = new Set(['currency', 'promptTextTokens', 'completionTextTokens']);
 
 export function isFreeDecisionModel(model: DecisionModel): boolean {
   // Unknown metadata is NOT evidence of a free tier: fail closed.
   if (model.paidOnly !== false && model.paid_only !== false) return false;
   if (model.paidOnly === true || model.paid_only === true) return false;
-  const price = model.pricing;
-  if (!price || price.currency !== 'pollen') return false;
-  // A currency-only object is *unpriced*, not a verified zero-cost model.
-  // Without at least one explicit numerical rate, fail closed.
-  if (!Object.keys(price).some(key => key !== 'currency')) return false;
-  return Object.entries(price).every(([key, value]) => {
-    if (key === 'currency') return true;
-    if (value === null || value === undefined || String(value).trim() === '') return false;
-    const n = Number(value);
-    return Number.isFinite(n) && n === 0;
-  });
+  // The same quote as the spending guard: zero base rates are insufficient
+  // if the catalog advertises mandatory safety fees or unpriced extras.
+  return Object.keys(model.pricing || {}).every(key => PRICED_FIELDS.has(key)) &&
+    catalogQuote(model, {}, 0, true).guardEstimate === 0;
 }
 
 function healthy(model: DecisionModel): boolean {
@@ -79,11 +75,14 @@ function validateQuestions(raw: string): Record<string, unknown> {
   return questions as Record<string, unknown>;
 }
 
-function estimateBilledCost(model: DecisionModel, input: string): number {
+function estimateBilledCost(model: DecisionModel, input: string): number | null {
   const prices = model.pricing || {};
+  if (Object.keys(prices).some(key => !PRICED_FIELDS.has(key))) {
+    return null; // There is no estimate for other billing units in this tool.
+  }
   const tokens = Math.max(2048, Math.ceil(input.length / 3));
-  const inputRate = Number(prices.promptTextTokens || 0);
-  const outputRate = Number(prices.completionTextTokens || 0);
+  const inputRate = numericCatalogPrice(prices.promptTextTokens) ?? 0;
+  const outputRate = numericCatalogPrice(prices.completionTextTokens) ?? 0;
   // Estimate only. The confirmation response discloses the uncertainty.
   return Math.max(0.000001, tokens * inputRate * 2 + 2048 * outputRate * 2);
 }
@@ -125,16 +124,15 @@ export const polliDecisionTool: ToolDefinition = tool({
         return 'Model ' + modelID + ' accepts only noul questions with string instructions (no choice/score or criteria).';
       }
       const isFree = isFreeDecisionModel(candidate);
-      if (!isFree) {
-        if (args.allow_paid !== true) return 'Model ' + modelID + ' is not zero-cost. Set allow_paid=true for explicit confirmation; no request was sent.';
-        const estimate = estimateBilledCost(candidate, args.state + args.questions_json);
-        const guard = checkCostControl('polli_decision', args, modelID, estimate, 'decision', {
-          confirmationRequired: true,
-          costLimit: 0,
-          estimatedIsMax: true,
-        });
-        if (!guard.allowed) return 'Billed decision model ' + modelID + ': ' + (guard.message || guard.reason || 'blocked');
+      if (!isFree && args.allow_paid !== true) {
+        return 'Model ' + modelID + ' is not zero-cost. Set allow_paid=true for explicit confirmation; no request was sent.';
       }
+      const estimate = isFree ? 0 : estimateBilledCost(candidate, args.state + args.questions_json);
+      const guard = checkCatalogCostControl('polli_decision', { ...args, model: modelID }, modelID, estimate, candidate, {
+        alwaysConfirm: !isFree,
+        estimatedIsMax: true,
+      });
+      if (!guard.allowed) return 'Decision model ' + modelID + ': ' + (guard.message || guard.reason || 'blocked');
       context.metadata({ title: (isFree ? '🆓 ' : '🌸 ') + 'Pollinations Decision — ' + modelID });
       const result = await httpsPost(DECISIONS_URL, {
         model: modelID,
@@ -147,7 +145,7 @@ export const polliDecisionTool: ToolDefinition = tool({
       }
       return JSON.stringify({
         model: modelID,
-        tier: isFree ? 'no numeric price advertised' : 'billed (confirmed)',
+        tier: isFree ? 'catalog quotes zero with no mandatory fees' : 'billed (confirmed)',
         answers: data.answers,
         usage: data.usage || null,
       }, null, 2);

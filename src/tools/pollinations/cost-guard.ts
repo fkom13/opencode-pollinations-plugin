@@ -10,7 +10,7 @@
 import { loadConfig, CONFIG_DIR } from '../../server/config.js';
 import { ModelRegistry } from '../../server/models/index.js';
 import { formatCost } from './shared.js';
-import { catalogQuote, tokenPriced } from './cost-quote.js';
+import { catalogQuote, tokenPriced, type CatalogPricing } from './cost-quote.js';
 import { t } from '../../locales/index.js';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -32,6 +32,7 @@ export interface CostControlOptions {
     confirmationRequired?: boolean;
     enablePaidTools?: boolean;
     estimatedIsMax?: boolean;
+    alwaysConfirm?: boolean;
 }
 
 // ─── Pending Requests Store ────────────────────────────────────────────────
@@ -100,8 +101,21 @@ export function checkCostControl(
     toolName: string,
     args: any,
     modelName: string,
-    estimatedCost: number,
+    estimatedCost: number | null,
     category: 'image' | 'video' | 'audio' | 'text' | '3d' | 'decision' = 'image',
+    options: CostControlOptions = {},
+): CostCheckResult {
+    return checkCatalogCostControl(toolName, args, modelName, estimatedCost,
+        ModelRegistry.getByNameOrAlias(category, modelName), options);
+}
+
+/** Use only when the caller has independently fetched the exact official catalog row. */
+export function checkCatalogCostControl(
+    toolName: string,
+    args: any,
+    modelName: string,
+    estimatedCost: number | null,
+    m: CatalogPricing | undefined,
     options: CostControlOptions = {},
 ): CostCheckResult {
     const config = loadConfig();
@@ -109,24 +123,20 @@ export function checkCostControl(
     const askConfirm = options.confirmationRequired ?? (config.costConfirmationRequired === true);
     const costLimit = options.costLimit ?? config.costThreshold ?? 0.0;
 
-    const m = ModelRegistry.getByNameOrAlias(category, modelName);
-
-    // Unknown/invalid estimates must never silently bypass a spending guard.
-    if (!Number.isFinite(estimatedCost) || estimatedCost < 0) {
+    // Null explicitly means no trustworthy quote; negative or otherwise
+    // invalid numeric estimates still indicate an estimator error.
+    if (estimatedCost !== null && (!Number.isFinite(estimatedCost) || estimatedCost < 0)) {
         return { allowed: false, reason: 'invalid_cost_estimate', message: 'Cost estimate unavailable or invalid; paid generation blocked.' };
     }
 
-    // An unlisted beta media model has no verified unit table; legacy
-    // image/video fallbacks are UI hints, not billable-model quotes.
-    const missingMediaPrice = !m && (category === 'image' || category === 'video');
-    const quote = catalogQuote(m, args, missingMediaPrice ? NaN : estimatedCost, options.estimatedIsMax);
+    const quote = catalogQuote(m, args, estimatedCost, options.estimatedIsMax);
     const maxCost = quote.guardEstimate;
     const average = quote.displayEstimate;
     const variable = tokenPriced(m);
     const safetyNote = quote.safety && quote.safety > 0
         ? '\n' + t('cost_guard.safety_reserve', { cost: formatCost(quote.safety) }) : '';
     const unknownText = t('cost_guard.unknown_total');
-    if (!enablePaid && (m?.paid_only || maxCost === null || (quote.safety ?? 0) > 0)) {
+    if (!enablePaid && (m?.paid_only || m?.paidOnly || maxCost === null || (quote.safety ?? 0) > 0)) {
         return { allowed: false, estimate: maxCost, reason: 'paid_model_disabled',
             message: t('cost_guard.wallet_protected', { modelName }) };
     }
@@ -147,14 +157,17 @@ export function checkCostControl(
             : t('cost_guard.cost_validated', { cost: formatCost(maxCost) });
         return { allowed: true, estimate: maxCost, message: message + safetyNote };
     }
-    if (maxCost === null || (askConfirm && maxCost > costLimit) || (confirmed && !covered)) {
+    if (maxCost === null || options.alwaysConfirm || (askConfirm && maxCost > costLimit) || (confirmed && !covered)) {
         const reqId = `req_${Math.random().toString(16).substring(2, 10)}`;
         savePendingRequest({ id: reqId, toolName, args, estimatedCost: maxCost, model: modelName, timestamp: Date.now() });
-        const reason = maxCost === null || average === null ? unknownText : variable
-            ? t('cost_guard.reason_token', { cost: formatCost(average), maxCost: formatCost(maxCost), limit: formatCost(costLimit) })
-            : t('cost_guard.reason_fixed', { cost: formatCost(maxCost), limit: formatCost(costLimit) });
+        const mandatoryConfirmation = options.alwaysConfirm || (confirmed && !covered);
+        const reason = maxCost === null || average === null ? unknownText : mandatoryConfirmation
+            ? t('cost_guard.estimated', { cost: formatCost(maxCost) }) : variable
+                ? t('cost_guard.reason_token', { cost: formatCost(average), maxCost: formatCost(maxCost), limit: formatCost(costLimit) })
+                : t('cost_guard.reason_fixed', { cost: formatCost(maxCost), limit: formatCost(costLimit) });
         return { allowed: false, estimate: maxCost, confirmationRequired: true, pendingRequestId: reqId,
-            reason: maxCost === null ? 'unknown_cost_confirmation' : 'cost_exceeds_limit',
+            reason: maxCost === null ? 'unknown_cost_confirmation' :
+                mandatoryConfirmation ? 'explicit_cost_confirmation' : 'cost_exceeds_limit',
             message: t('cost_guard.confirmation_req', { reasonText: reason + safetyNote, reqId }) };
     }
     const summary = maxCost > 0 && average !== null ? (variable

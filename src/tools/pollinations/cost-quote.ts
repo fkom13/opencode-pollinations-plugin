@@ -1,4 +1,3 @@
-import type { PollinationsModel } from '../../server/models/types.js';
 import { numericCatalogPrice } from './shared.js';
 
 // Published 2026-12-18: https://gen.pollinations.ai/docs/tag/safety
@@ -19,10 +18,30 @@ export function safetyReserve(required: unknown): number | null {
     return rate * 50_000 / 1_000_000;
 }
 
-export function tokenPriced(m: PollinationsModel | undefined): boolean {
-    if (!m?.pricing || m.flat_rate === true) return false;
-    return Object.keys(m.pricing).some(key => /^(?:prompt|completion).*Tokens$/.test(key))
-        && m.pricing.completionVideoSeconds === undefined && m.pricing.completionAudioSeconds === undefined;
+// The model registry and the independent decision catalog expose the same
+// billing metadata. Pass the exact catalog row for the model being sent.
+export interface CatalogPricing {
+    paid_only?: boolean;
+    paidOnly?: boolean;
+    pricing?: unknown;
+    flat_rate?: unknown;
+    required_safety?: unknown;
+    pricing_adjustments?: unknown;
+    pricing_variants?: unknown;
+    pricing_units?: unknown;
+    staticCatalogFallback?: true;
+}
+
+function priceTable(value: unknown): Record<string, unknown> | undefined {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown> : undefined;
+}
+
+export function tokenPriced(m: CatalogPricing | undefined): boolean {
+    const pricing = priceTable(m?.pricing);
+    if (!pricing || m?.flat_rate === true) return false;
+    return Object.keys(pricing).some(key => /^(?:prompt|completion).*Tokens$/.test(key))
+        && pricing.completionVideoSeconds === undefined && pricing.completionAudioSeconds === undefined;
 }
 
 const nonempty = (value: unknown): boolean => value !== undefined && value !== null &&
@@ -33,11 +52,14 @@ export interface CatalogQuote {
     displayEstimate: number | null;
     safety: number | null;
 }
-export function catalogQuote(m: PollinationsModel | undefined, args: {output_format?: string} | null,
-                             estimate: number, estimatedIsMax = false): CatalogQuote {
+export function catalogQuote(m: CatalogPricing | undefined, args: {output_format?: string} | null,
+                             estimate: number | null, estimatedIsMax = false): CatalogQuote {
     const safety = safetyReserve(m?.required_safety);
     const unbounded = (): CatalogQuote => ({ guardEstimate: null, displayEstimate: null, safety });
-    if (safety === null || !Number.isFinite(estimate) || estimate < 0) return unbounded();
+    // A fallback estimate (however plausible) is not the price of an unlisted
+    // model or of a static row whose safety fees may have changed.
+    if (!m || m.staticCatalogFallback || safety === null || estimate === null ||
+        !Number.isFinite(estimate) || estimate < 0) return unbounded();
     // Neither a historic average nor a static-image unit price is a GIF
     // quote. Variant predicates, extra fees and units need an exact match;
     // until that is implemented, never silently apply the base table.
@@ -45,8 +67,10 @@ export function catalogQuote(m: PollinationsModel | undefined, args: {output_for
         nonempty(m?.pricing_variants) || nonempty(m?.pricing_units)) return unbounded();
 
     let base = estimate;
-    const prices = Object.entries(m?.pricing || {}).filter(([key]) => key !== 'currency');
-    if (m && (!prices.length || prices.some(([, price]) => numericCatalogPrice(price) === undefined))) return unbounded();
+    const pricing = priceTable(m.pricing);
+    if (!pricing || pricing.currency !== 'pollen') return unbounded();
+    const prices = Object.entries(pricing).filter(([key]) => key !== 'currency');
+    if (!prices.length || prices.some(([, price]) => numericCatalogPrice(price) === undefined)) return unbounded();
     if (m?.flat_rate === true) {
         // A single output charge in the published table is the generation
         // price, even when the unit key contains 'Tokens'. An edit with input
